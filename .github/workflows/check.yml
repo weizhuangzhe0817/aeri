@@ -1,0 +1,49 @@
+name: Translations missing check
+
+# Manual run only: list what one language is still missing, in English, by file.
+# The Tests workflow already puts the all-languages table on every run's Summary;
+# this one exists for the per-language detail (e.g. `zh-TW` when catching a
+# translation up), without needing Node installed locally.
+# The output goes to the run's Summary page, not a downloadable artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      language:
+        description: "Language code in locales/, e.g. zh-TW (leave empty for the all-languages table)"
+        required: false
+        default: "zh-TW"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  translations:
+    name: List missing translations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: .github/scripts
+
+      # Missing messages are the point, not a failure. An unknown language
+      # code is the one case the script reports itself and exits non-zero on.
+      - name: Missing translations
+        env:
+          LANGUAGE: ${{ inputs.language }}
+        run: |
+          output="$(node .github/scripts/translations.cjs "$LANGUAGE")"
+          {
+            echo "## ${LANGUAGE:-all languages}"
+            echo
+            echo '```text'
+            printf '%s\n' "$output"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
