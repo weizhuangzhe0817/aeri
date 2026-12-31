@@ -82,7 +82,8 @@ liblzma = { version = "0.4.9", features = ["static"] }
 # AirPlay speakers (airplay.rs): finding them on the network (only with Settings ›
 # Network › Allow local network scan on).
 mdns-sd = "0.22.0"
-# This computer's own addresses, for Aeri Link (aerilink.rs); already here for mdns-sd.
+# This computer's own addresses, for Aeri Link (aerilink.rs) and to look for DLNA speakers
+# from each (dlna.rs); already here for mdns-sd.
 if-addrs = "0.15.0"
 # Chromecast speakers' control channel is TLS (chromecast.rs); already here for reqwest.
 native-tls = "0.2"
@@ -131,10 +132,12 @@ openssl = { version = "0.10", features = ["vendored"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["coreml"] }
 # The login Keychain for the sign-ins.
 keyring = { version = "3.6.3", features = ["apple-native"] }
+# The block AppKit calls for a scroll over the tray icon (tray.rs).
+block2 = "0.6"
 # The traffic lights on the app's own top row (ui/titlebar.rs), the Dock icon (dock_icon.rs),
 # and the menu bar and the Dock's reopen (macos.rs).
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSBitmapImageRep", "NSButton", "NSControl", "NSEvent", "NSGraphics", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSScreen", "NSTrackingArea", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "block2", "NSApplication", "NSBitmapImageRep", "NSButton", "NSControl", "NSEvent", "NSGraphics", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSScreen", "NSStatusBarButton", "NSStatusItem", "NSTrackingArea", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSAppleEventDescriptor", "NSAppleEventManager", "NSGeometry", "NSObjCRuntime", "NSProcessInfo", "NSString", "NSUserDefaults"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

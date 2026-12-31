@@ -513,13 +513,60 @@ pub fn parse_duration_input(input: &str) -> Option<u32> {
 /// line sung doesn't stay up through it. Lyrics without timing are just their words.
 /// `shift_ms` is added to every stamp: the song's own timing, as set in the app.
 pub fn to_lrc(l: &Lyrics, shift_ms: i32) -> String {
+    lrc(l, shift_ms, false)
+}
+
+/// `to_lrc` with a `<mm:ss.xx>` before each timed word and where singing stops (enhanced
+/// LRC), for readers known to take those: others show them.
+pub fn to_word_lrc(l: &Lyrics, shift_ms: i32) -> String {
+    lrc(l, shift_ms, true)
+}
+
+fn lrc_stamp(ms: i32) -> String {
+    let cs = ms.max(0) / 10;
+    format!("{:02}:{:02}.{:02}", cs / 6000, cs / 100 % 60, cs % 100)
+}
+
+/// A line's words, each after its time. Background vocals are left out, since they're sung
+/// over the others and the times have to go up. None when the line has no timed words.
+fn lrc_words(line: &Line, shift_ms: i32) -> Option<String> {
+    let tag = |ms: i32| format!("<{}>", lrc_stamp(ms + shift_ms));
+    let mut out = String::new();
+    let mut sung_until = None;
+    for part in line.parts.iter().filter(|p| !p.bg) {
+        let word = part.text.trim();
+        if word.is_empty() || part.text.starts_with(char::is_whitespace) {
+            // Breaks and indents between words (formatted TTML) are one space.
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            if word.is_empty() {
+                continue;
+            }
+        }
+        if let Some(end) = sung_until.filter(|end| *end < part.start) {
+            // Held apart from the next word: this one stops before it.
+            let space = if out.ends_with(' ') { out.pop() } else { None };
+            out.push_str(&tag(end));
+            out.extend(space);
+        }
+        out.push_str(&tag(part.start));
+        out.push_str(word);
+        if part.text.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        sung_until = Some(part.start + part.dur);
+    }
+    let end = tag(sung_until?);
+    out.truncate(out.trim_end().len());
+    Some(out + &end)
+}
+
+fn lrc(l: &Lyrics, shift_ms: i32, words: bool) -> String {
     if l.sync == Sync::None {
         return plain_words(l);
     }
-    let stamp = |ms: i32| {
-        let cs = (ms + shift_ms).max(0) / 10;
-        format!("[{:02}:{:02}.{:02}]", cs / 6000, cs / 100 % 60, cs % 100)
-    };
+    let stamp = |ms: i32| format!("[{}]", lrc_stamp(ms + shift_ms));
     let mut out = Vec::with_capacity(l.lines.len());
     for (i, line) in l.lines.iter().enumerate() {
         if line.instrumental {
@@ -531,7 +578,8 @@ pub fn to_lrc(l: &Lyrics, shift_ms: i32) -> String {
             out.push(stamp(line.start));
             continue;
         }
-        out.push(format!("{}{text}", stamp(line.start)));
+        let timed = words.then(|| lrc_words(line, shift_ms)).flatten();
+        out.push(format!("{}{}", stamp(line.start), timed.as_deref().unwrap_or(text)));
         // A long quiet after this line that the lyrics don't mark: clear it at its end.
         let next = l.lines.get(i + 1);
         let quiet = next.map_or(line.dur > 0, |n| !n.instrumental && line.dur > 0 && n.start - line.end() > 5000);
@@ -1969,9 +2017,14 @@ fn stamps(s: &str, open: char, close: char) -> Vec<(std::ops::Range<usize>, &str
         let Some(c) = s[o + 1..].find(close) else { break };
         let inner = &s[o + 1..o + 1 + c];
         front &= s[out.last().map_or(0, |(r, _)| r.end)..o].trim().is_empty();
-        let is_time = inner.split_once(':').is_some_and(|(m, sec)| {
-            digits(m) && sec.split_once('.').map_or(front && digits(sec), |(a, b)| digits(a) && digits(b))
-        });
+        let parts: Vec<&str> = inner.split(':').collect();
+        // Three parts need a fraction: "[00:12:34]" in some files is 12.34
+        // seconds, not 12 minutes and 34 seconds.
+        let is_time = (2..=3).contains(&parts.len())
+            && parts[..parts.len() - 1].iter().all(|p| digits(p))
+            && parts[parts.len() - 1]
+                .split_once('.')
+                .map_or(front && parts.len() == 2 && digits(parts[parts.len() - 1]), |(a, b)| digits(a) && digits(b));
         if is_time {
             out.push((o..o + c + 2, inner));
             i = o + c + 2;
@@ -2006,6 +2059,34 @@ fn remove_ranges(s: &str, ranges: &[(std::ops::Range<usize>, &str)]) -> String {
     out
 }
 
+
+/// Singer labels in enhanced LRC ("v1:", "v2:") name who sings. They are not
+/// words, so they stay out of the text and the karaoke parts.
+fn without_singer_label(s: &str) -> String {
+    fn label_end(t: &str) -> Option<usize> {
+        let rest = t.strip_prefix(['v', 'V'])?;
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits == 0 {
+            return None;
+        }
+        let after = &rest[digits..];
+        let colon = after.chars().next().filter(|c| *c == ':' || *c == '：')?;
+        Some(t.len() - after.len() + colon.len_utf8())
+    }
+    let t = s.trim_start();
+    if let Some(end) = label_end(t) {
+        return t[end..].trim_start().to_owned();
+    }
+    // The label can also sit just after the first word stamp.
+    if let Some((range, _)) = word_stamps(t).first().filter(|(range, _)| range.start == 0) {
+        let rest = t[range.end..].trim_start();
+        if let Some(end) = label_end(rest) {
+            return format!("{}{}", &t[..range.end], rest[end..].trim_start());
+        }
+    }
+    s.to_owned()
+}
+
 /// `parseLRC`: line LRC, enhanced (word-by-word) LRC and `[bg: …]` background vocals.
 pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
@@ -2036,13 +2117,20 @@ pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
             }
             _ => (g.clone(), None),
         };
+        let main = without_singer_label(&main);
+        let bg = bg.as_deref().map(without_singer_label);
         let o = split_stamps(&main);
         // Whitespace-only text between two stamps: the words are spaced by their own segments.
         let spaced = o.iter().enumerate().any(|(e, w)| e % 2 == 0 && e > 0 && e < o.len() - 1 && !w.is_empty() && w.trim().is_empty());
+        // Words before the first word stamp still need a part, or the karaoke
+        // renderer, which shows the parts, drops them. Only on a timed line:
+        // a plain line must stay part-free so its repeats are sung at each time.
+        let timed = !word_stamps(&main).is_empty() || bg.as_deref().is_some_and(|b| !word_stamps(b).is_empty());
         let mut parts: Vec<Part> = Vec::new();
-        let mut prev: Option<i32> = None;
+        // Latest part in each vocal stream, so a stamp closes both in constant time.
+        let mut latest: [Option<usize>; 2] = [None; 2];
         let mut b = String::new();
-        let mut walk = |w: &str, is_bg: bool, parts: &mut Vec<Part>, b: &mut String| {
+        let walk = |w: &str, is_bg: bool, parts: &mut Vec<Part>, b: &mut String, latest: &mut [Option<usize>; 2]| {
             for (m, seg) in split_stamps(w).into_iter().enumerate() {
                 if m % 2 == 0 {
                     let mut d = seg.to_owned();
@@ -2051,34 +2139,50 @@ pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
                         d = if t.is_empty() && !d.is_empty() { " ".to_owned() } else { t.to_owned() };
                     }
                     b.push_str(&d);
-                    if let Some(last) = parts.last_mut() {
+                    // Leading words belong to their own vocal stream. Background
+                    // words must not join the main part that came before them.
+                    if let Some(last) = parts.last_mut().filter(|last| last.bg == is_bg) {
                         last.text.push_str(&d);
+                        latest[is_bg as usize] = Some(parts.len() - 1);
+                    } else if timed && !d.trim().is_empty() {
+                        parts.push(Part { start: c, dur: 0, text: d, bg: is_bg });
+                        latest[is_bg as usize] = Some(parts.len() - 1);
                     }
                 } else {
                     let d = lrc_time(seg);
-                    if let (Some(p), Some(last)) = (prev, parts.last_mut()) {
-                        last.dur = d - p;
+                    // Main and background parts run side by side. A stamp ends
+                    // the open part in each stream, not only the last part.
+                    for idx in latest.iter().flatten() {
+                        let part = &mut parts[*idx];
+                        if part.dur == 0 {
+                            part.dur = d.saturating_sub(part.start).max(0);
+                        }
                     }
                     parts.push(Part { start: d, dur: 0, text: String::new(), bg: is_bg });
-                    prev = Some(d);
+                    latest[is_bg as usize] = Some(parts.len() - 1);
                 }
             }
         };
-        walk(&main, false, &mut parts, &mut b);
+        walk(&main, false, &mut parts, &mut b, &mut latest);
         if let Some(bg) = &bg {
-            walk(bg, true, &mut parts, &mut b);
+            walk(bg, true, &mut parts, &mut b, &mut latest);
         }
         let plain: String = remove_ranges(&main, &word_stamps(&main));
         if is_credit_line(&plain) {
             continue;
         }
         let line = Line { start: c, dur: u - c, text: b.trim().to_owned(), parts, ..Default::default() };
-        if line.parts.is_empty() {
-            // Sung at each of its times: a file can write a chorus once, with all of them.
-            lines.extend(times.iter().map(|&start| Line { start, dur: 0, ..line.clone() }));
-        } else {
-            lines.push(line);
-        }
+        // Sung at each of its times: a file can write a chorus once, with all of them.
+        // A word-timed repeat keeps the words, shifted to that repeat's start.
+        lines.extend(times.iter().map(|&start| {
+            let mut line = Line { start, dur: 0, ..line.clone() };
+            for p in &mut line.parts {
+                // A huge word time saturates in `lrc_time`. Shifting it for a
+                // repeat must saturate too, not overflow.
+                p.start = p.start.saturating_add(start.saturating_sub(c));
+            }
+            line
+        }));
     }
     // Repeats belong further down, and files have the odd time out of order.
     lines.sort_by_key(|l| l.start);
@@ -2095,8 +2199,20 @@ pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
                 for f in &a.parts {
                     c = c.max(f.start);
                 }
-                let last = a.parts.last_mut().unwrap();
-                last.dur = (next_start - last.start).max(0);
+                // Each stream's open last part runs to the next line. A part
+                // already closed by a stamp keeps its duration.
+                let mut done = [false; 2];
+                for part in a.parts.iter_mut().rev() {
+                    if !done[part.bg as usize] {
+                        done[part.bg as usize] = true;
+                        if part.dur == 0 {
+                            part.dur = (next_start - part.start).max(0);
+                        }
+                    }
+                    if done[0] && done[1] {
+                        break;
+                    }
+                }
                 a.dur = (c - a.start).max(0);
             }
         } else {
@@ -2105,10 +2221,19 @@ pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
             if a.dur == 0 && i > 0 {
                 a.dur = i;
             }
-            if let Some(last) = a.parts.last_mut() {
-                let u = song_ms - last.start;
-                if u > 0 {
-                    last.dur = u;
+            let mut done = [false; 2];
+            for part in a.parts.iter_mut().rev() {
+                if !done[part.bg as usize] {
+                    done[part.bg as usize] = true;
+                    if part.dur == 0 {
+                        let u = song_ms - part.start;
+                        if u > 0 {
+                            part.dur = u;
+                        }
+                    }
+                }
+                if done[0] && done[1] {
+                    break;
                 }
             }
         }
@@ -3465,6 +3590,26 @@ Two");
     }
 
     #[test]
+    fn word_lrc_times_each_word() {
+        let part = |start, dur, text: &str, bg| Part { start, dur, text: text.into(), bg };
+        let mut l = timed(&[(1000, 2000, "Hold on (oh)", false), (4000, 1000, "No words timed", false)], Sync::Word);
+        // "on" is held apart from "Hold", and the backing vocals overlap both.
+        l.lines[0].parts = vec![part(1000, 400, "Hold", false), part(1400, 0, "\n  ", false), part(1600, 900, "on ", false), part(1200, 1800, "oh", true)];
+        let text = "[00:01.00]<00:01.00>Hold<00:01.40> <00:01.60>on<00:02.50>
+[00:04.00]No words timed
+[00:05.00]";
+        assert_eq!(to_word_lrc(&l, 0), text);
+        assert!(to_word_lrc(&l, 500).starts_with("[00:01.50]<00:01.50>Hold<00:01.90> <00:02.10>on<00:03.00>"));
+        // Syllables stay together.
+        l.lines[0].parts = vec![part(1000, 400, "Hol", false), part(1400, 200, "ding", false)];
+        assert_eq!(to_word_lrc(&l, 0).lines().next(), Some("[00:01.00]<00:01.00>Hol<00:01.40>ding<00:01.60>"));
+        // It reads back with the same times.
+        let back = parse_lrc(text, 5000);
+        assert_eq!(back[0].text, "Hold on");
+        assert_eq!(back[0].parts.iter().filter(|p| !p.text.trim().is_empty()).map(|p| (p.start, p.text.trim())).collect::<Vec<_>>(), [(1000, "Hold"), (1600, "on")]);
+    }
+
+    #[test]
     fn enhanced_lrc_parts() {
         let l = parse_lrc("[00:31.69] <00:31.69> Like <00:35.63>   <00:35.64> the <00:35.69>\n[00:40.00] Next", 60_000);
         assert_eq!(l[0].text, "Like the");
@@ -3504,6 +3649,88 @@ Two");
         // Only in front of a line: a time of day in the words is one of the words.
         let l = parse_lrc("[00:05.00]Meet me at [12:30] sharp", 10_000);
         assert_eq!((l.len(), l[0].start, l[0].text.as_str()), (1, 5000, "Meet me at [12:30] sharp"));
+    }
+
+    #[test]
+    fn an_lrc_time_with_hours_is_a_time() {
+        // `lrc_time` already reads `h:mm:ss.xx`; the stamp gate must let it through,
+        // for line stamps and word stamps alike.
+        let l = parse_lrc("[1:02:03.04] <1:02:03.04> Hello\n[1:02:05.00]World", 3_800_000);
+        assert_eq!(l.iter().map(|l| (l.start, l.text.as_str())).collect::<Vec<_>>(), [(3_723_040, "Hello"), (3_725_000, "World")]);
+        // The word stamp makes a part, timed like a minute-form one.
+        assert_eq!(l[0].parts.iter().map(|p| (p.start, p.dur, p.text.trim())).collect::<Vec<_>>(), [(3_723_040, 1960, "Hello")]);
+    }
+
+    #[test]
+    fn an_lrc_time_with_three_parts_needs_a_fraction() {
+        // Some files write 12.34 seconds as "[00:12:34]". Without a fraction
+        // it is not read as 12 minutes and 34 seconds.
+        let l = parse_lrc("[00:12:34]Words\n[00:20.00]Next", 60_000);
+        assert_eq!(l.iter().map(|l| (l.start, l.text.as_str())).collect::<Vec<_>>(), [(20_000, "Next")]);
+        let l = parse_lrc("[00:12:34.56]Words\n[13:00.00]Next", 900_000);
+        assert_eq!(l[0].start, 754_560);
+    }
+
+    #[test]
+    fn lrc_singer_labels_are_hidden() {
+        // "v1:" names the singer. It is not a sung word, before the first
+        // word stamp or just after it.
+        for line in ["[00:05.00]v1: Hello <00:06.00>world", "[00:05.00]<00:05.00>v1: Hello <00:06.00>world"] {
+            let l = parse_lrc(&format!("{line}\n[00:10.00]Next"), 20_000);
+            assert_eq!(l[0].text, "Hello world", "{line}");
+            assert!(l[0].parts.iter().all(|p| !p.text.contains("v1:")), "{line}");
+        }
+        let l = parse_lrc("[00:05.00]v2: Hello\n[00:10.00]Next", 20_000);
+        assert_eq!(l[0].text, "Hello");
+    }
+
+    #[test]
+    fn an_lrc_word_timed_line_with_several_times_is_sung_at_each() {
+        // The repeats keep their words, shifted to each repeat's start.
+        for stamp in ["<00:05.00>", "<0:00:05.00>"] {
+            let l = parse_lrc(&format!("[00:05.00][00:10.00]{stamp}One\n[00:15.00]Next"), 20_000);
+            let got: Vec<_> = l.iter().map(|l| (l.start, l.text.as_str(), l.parts.first().map(|p| p.start))).collect();
+            assert_eq!(got, [(5000, "One", Some(5000)), (10_000, "One", Some(10_000)), (15_000, "Next", None)], "{stamp}");
+        }
+    }
+
+    #[test]
+    fn lrc_words_before_the_first_word_stamp_are_a_part() {
+        // The karaoke renderer shows the parts, so the leading words need one,
+        // starting with the line and running to the first word stamp.
+        for stamp in ["<00:06.00>", "<0:00:06.00>"] {
+            let l = parse_lrc(&format!("[00:05.00]Hello {stamp}world\n[00:10.00]Next"), 20_000);
+            assert_eq!(l[0].text, "Hello world", "{stamp}");
+            let got: Vec<_> = l[0].parts.iter().map(|p| (p.start, p.dur, p.text.as_str())).collect();
+            assert_eq!(got, [(5000, 1000, "Hello "), (6000, 4000, "world")], "{stamp}");
+        }
+    }
+
+    #[test]
+    fn lrc_leading_background_words_stay_background() {
+        // The main part already exists when the background words are walked.
+        // They still need a background part of their own.
+        let l = parse_lrc("[00:05.00]Main [bg: before <00:06.00>after]\n[00:10.00]Next", 20_000);
+        let got: Vec<_> = l[0].parts.iter().map(|p| (p.start, p.dur, p.text.as_str(), p.bg)).collect();
+        assert_eq!(got, [(5000, 1000, "Main ", false), (5000, 1000, " before ", true), (6000, 4000, "after", true)]);
+    }
+
+    #[test]
+    fn lrc_background_text_keeps_the_main_part_duration() {
+        // Background text after unclosed main words: both streams run to the
+        // next line, or to the end of the song on the last line.
+        for (text, dur) in [("[00:05.00]<00:05.00>Main words [bg: echo]\n[00:10.00]Next", 5000), ("[00:05.00]<00:05.00>Main words [bg: echo]", 15_000)] {
+            let l = parse_lrc(text, 20_000);
+            let got: Vec<_> = l[0].parts.iter().map(|p| (p.start, p.dur, p.text.as_str(), p.bg)).collect();
+            assert_eq!(got, [(5000, dur, "Main words ", false), (5000, dur, " echo", true)], "{text}");
+        }
+    }
+
+    #[test]
+    fn an_lrc_repeat_with_a_huge_word_time_does_not_overflow() {
+        // The word time saturates at i32::MAX. The repeat shift saturates too.
+        let l = parse_lrc("[00:01.00][00:02.00]<999999:00.00>word", 10_000);
+        assert_eq!(l.iter().map(|l| l.parts[0].start).collect::<Vec<_>>(), [i32::MAX, i32::MAX]);
     }
 
     #[test]

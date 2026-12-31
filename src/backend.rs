@@ -46,13 +46,16 @@ pub enum Req {
     Explore(Vec<String>, Option<String>),
     /// A Moods & genres category, by its browse params.
     Mood(String),
-    Search(String),
+    /// A search of everything, and whether its songs, videos and Top result come in the
+    /// order YouTube Music picks for the account (Personalized search results).
+    Search(String, bool),
     /// A search sent signed out even when signed in (the Spotify import's Search buttons).
     SearchSignedOut(String),
     /// A search of only your library or only your uploads.
     SearchIn { query: String, scope: ytm::Scope },
     /// The next page of a filtered search, by the token of the section it belongs to.
-    SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String },
+    /// `signed_in`: that token came from a search sent as the account, so this goes as it too.
+    SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String, signed_in: bool },
     /// Suggestions for a query; `round` comes back with them, so stale ones can be dropped.
     Suggest { query: String, round: u64 },
     /// What a pasted link (a `Link::Song` or `Link::Resolve`) stands for.
@@ -137,8 +140,9 @@ pub enum Req {
     /// Radio seeded from a track (`seed`, its id); appended to the queue. `song_of`: the
     /// track, when it's a music video to play as its song: the song's radio is asked for.
     /// `mix`: a list's own mix to take the radio from instead of the seed's (see `ytm::radio`).
+    /// `related`: its related songs instead, or the radio when it has none.
     /// `ask`: which ask it is, given back with the answer (`Resp::Radio`, `RadioFailed`).
-    Radio { seed: String, song_of: Option<Track>, smart: bool, mix: Option<String>, ask: u64 },
+    Radio { seed: String, song_of: Option<Track>, smart: bool, mix: Option<String>, related: bool, ask: u64 },
     /// A song's first page of comments (now playing's Comments panel).
     Comments { video_id: String },
     /// Related songs, playlists, and artists for a song (now playing's Related panel).
@@ -235,7 +239,7 @@ impl Req {
             Req::MoreQuickPicks(_) => crate::tr!("nav-quick-picks"),
             Req::Explore(..) => crate::tr!("nav-explore"),
             Req::Mood(_) => crate::tr!("nav-mood-genres"),
-            Req::Search(_) | Req::SearchSignedOut(_) | Req::SearchIn { .. } | Req::SearchMore { .. } => crate::tr!("settings-search"),
+            Req::Search(..) | Req::SearchSignedOut(_) | Req::SearchIn { .. } | Req::SearchMore { .. } => crate::tr!("settings-search"),
             Req::Suggest { .. } => crate::tr!("settings-search"),
             Req::ForgetSearch(_) => crate::tr!("nav-remove-recent-search"),
             Req::Album { .. } | Req::SongAlbum(_) => crate::tr!("ui-album"),
@@ -302,7 +306,7 @@ impl Req {
     /// listener asked for. Some are asked for without a visit: Home and the library at
     /// launch, the playlists kept downloaded.
     fn browses(&self) -> bool {
-        matches!(self, Req::Home(..) | Req::MoreQuickPicks(_) | Req::Explore(..) | Req::Mood(_) | Req::Search(_) | Req::SearchIn { .. } | Req::SearchMore { .. } | Req::Album { .. } | Req::Artist(_) | Req::Playlist { .. } | Req::Library | Req::History | Req::HistoryMore(_) | Req::ListenAgain(..) | Req::ListenAgainMore(_) | Req::Uploads)
+        matches!(self, Req::Home(..) | Req::MoreQuickPicks(_) | Req::Explore(..) | Req::Mood(_) | Req::Search(..) | Req::SearchIn { .. } | Req::SearchMore { .. } | Req::Album { .. } | Req::Artist(_) | Req::Playlist { .. } | Req::Library | Req::History | Req::HistoryMore(_) | Req::ListenAgain(..) | Req::ListenAgainMore(_) | Req::Uploads)
     }
 
     /// Background requests fail quietly (logged, no toast).
@@ -393,6 +397,9 @@ pub struct SearchResults {
     pub query: String,
     /// All of YouTube Music, or just your library or your uploads.
     pub scope: ytm::Scope,
+    /// Whether it was asked for in the account's own order (Personalized search results);
+    /// `None`: sent signed out, or of your own music, which that setting doesn't change.
+    pub personal: Option<bool>,
     /// YouTube Music's own Top result for the search, when it answered with one.
     pub top: Option<Card>,
     /// The spelling its answer went by, or offers.
@@ -400,12 +407,16 @@ pub struct SearchResults {
     pub tracks: Vec<Track>,
     /// The token for the songs after these, while YouTube Music has more.
     pub tracks_more: Option<String>,
+    /// Whether that token came from a search sent as the account.
+    pub tracks_more_signed_in: bool,
     /// Whether those songs are on their way.
     pub tracks_more_loading: bool,
     /// Videos, including uploads that have no song version (remixes, live sets).
     pub videos: Vec<Track>,
     /// The token for the videos after these, while YouTube Music has more.
     pub videos_more: Option<String>,
+    /// Whether that token came from a search sent as the account.
+    pub videos_more_signed_in: bool,
     /// Whether those videos are on their way.
     pub videos_more_loading: bool,
     pub albums: Vec<Card>,
@@ -428,6 +439,8 @@ pub struct SearchResults {
 pub struct Collection {
     pub id: String,
     pub is_album: bool,
+    /// The E badge on the album's header, independent of its tracks.
+    pub album_explicit: bool,
     /// Album's playlist ID for saving it to the account library.
     pub save_id: Option<String>,
     /// The list's own mix, which its Radio button plays (see `ytm::radio`).
@@ -629,6 +642,9 @@ pub struct Library {
     pub playlists_failed: bool,
     pub albums_failed: bool,
     pub artists_failed: bool,
+    /// Every page of the playlists loaded: one it lacks really isn't in the library. A later
+    /// page failing leaves this false, as the cards are only part of them.
+    pub playlists_complete: bool,
 }
 
 /// The signed-in account's channels.
@@ -743,7 +759,8 @@ pub enum Resp {
     Art { key: String, art: Option<Art> },
     /// `ask`: the request's (`Req::Radio`).
     /// `mix`: the mix it's from, `None` when that couldn't be made and it's the song's radio.
-    Radio { seed: String, tracks: Vec<Track>, chips: Vec<crate::model::RadioChip>, mix: Option<String>, smart: bool, ask: u64 },
+    /// `related`: they're its related songs, not a radio's.
+    Radio { seed: String, tracks: Vec<Track>, chips: Vec<crate::model::RadioChip>, mix: Option<String>, related: bool, smart: bool, ask: u64 },
     /// The radio asked for as `ask` (not a smart shuffle's) failed, or its answer was
     /// dropped: sent after the error, so autoplay may ask again.
     RadioFailed { ask: u64 },
@@ -884,6 +901,37 @@ impl Resp {
     }
 }
 
+/// The longest a signed-in search waits for each request it sends signed out. One refused is
+/// tried again for 5 s or more, which would hold up a page the account's answers can fill.
+const SIGNED_OUT_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// `request`'s answer, or a failure once it has taken [`SIGNED_OUT_WAIT`].
+async fn in_time<T>(request: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    tokio::time::timeout(SIGNED_OUT_WAIT, request).await?
+}
+
+/// The songs of a search sent both ways, and whether their next-page token is the
+/// account's: `everyones` (sent signed out) in its order, then the account's songs it lacks
+/// (a signed-out search misses some releases). Without those, the account's page as it came.
+/// It only fails when both did.
+fn merge_songs(everyones: anyhow::Result<ytm::SearchPage>, own: anyhow::Result<ytm::SearchPage>) -> anyhow::Result<(ytm::SearchPage, bool)> {
+    let mut page = match (everyones, &own) {
+        (Err(e), _) => {
+            log::warn!("the signed-out search's songs didn't load, using the account's: {e:#}");
+            return own.map(|p| (p, true));
+        }
+        (Ok(p), Ok(o)) if p.tracks.is_empty() && !o.tracks.is_empty() => {
+            log::warn!("the signed-out search found no songs, using the account's");
+            return own.map(|p| (p, true));
+        }
+        (Ok(p), _) => p,
+    };
+    let own = own.inspect_err(|e| log::warn!("the account's own songs for the search didn't load: {e:#}")).unwrap_or_default();
+    let mut seen: HashSet<String> = page.tracks.iter().map(|t| t.id.clone()).collect();
+    page.tracks.extend(own.tracks.into_iter().filter(|t| seen.insert(t.id.clone())));
+    Ok((page, false))
+}
+
 /// A search of your library or uploads, laid out as the search page shows any search:
 /// songs apart from videos, and the pages it found by kind.
 fn search_in(found: ytm::ScopedResults, query: String, scope: ytm::Scope) -> SearchResults {
@@ -891,6 +939,7 @@ fn search_in(found: ytm::ScopedResults, query: String, scope: ytm::Scope) -> Sea
     let mut r = SearchResults {
         query,
         scope,
+        personal: None,
         top: None,
         spelling: None,
         all_artists: Vec::new(),
@@ -898,9 +947,11 @@ fn search_in(found: ytm::ScopedResults, query: String, scope: ytm::Scope) -> Sea
         all_playlists: Vec::new(),
         tracks,
         tracks_more: None,
+        tracks_more_signed_in: true,
         tracks_more_loading: false,
         videos,
         videos_more: None,
+        videos_more_signed_in: true,
         videos_more_loading: false,
         albums: Vec::new(),
         artists: Vec::new(),
@@ -1730,7 +1781,7 @@ impl Backend {
         };
         // A search's next page always answers as `Resp::SearchMore`, so its list stops waiting.
         let search_more = match &req {
-            Req::SearchMore { query, scope, section, token } => Some((query.clone(), *scope, *section, token.clone())),
+            Req::SearchMore { query, scope, section, token, .. } => Some((query.clone(), *scope, *section, token.clone())),
             _ => None,
         };
         let history_more = match &req {
@@ -1941,11 +1992,14 @@ impl Backend {
                 }
                 Req::Explore(preferred_artists, country) => self.explore(&preferred_artists, country, me).await?,
                 Req::Mood(params) => Resp::Mood(ytm::mood(api, &params, me).await?),
-                Req::Search(query) => self.search(query, me).await?,
-                Req::SearchSignedOut(query) => self.search(query, false).await?,
+                Req::Search(query, personal) => self.search(query, me, personal, epoch).await?,
+                Req::SearchSignedOut(query) => self.search(query, false, false, epoch).await?,
                 Req::SearchIn { query, scope } => Resp::SearchIn(search_in(ytm::search_in(api, &query, scope).await?, query, scope)),
-                Req::SearchMore { query, scope, section, token } => {
-                    let page = ytm::search_more(api, &token, me).await?;
+                Req::SearchMore { query, scope, section, token, signed_in } => {
+                    let page = ytm::search_more(api, &token, signed_in).await?;
+                    if !signed_in && section == SearchSection::Songs {
+                        self.note_savable(&page.tracks, epoch);
+                    }
                     Resp::SearchMore { query, scope, section, token, tracks: page.tracks, continuation: page.continuation }
                 }
                 Req::Suggest { query, round } => {
@@ -2189,11 +2243,21 @@ impl Backend {
                     });
                     Resp::Art { key, art }
                 }
-                Req::Radio { seed, song_of, smart, mix, ask } => {
+                Req::Radio { seed, song_of, smart, mix, related, ask } => {
                     // A music video's radio is music videos; its song's is songs, as from the
                     // song itself. The lookup is shared with its play's (one per video).
                     let song = self.song_version(&seed, song_of.as_ref(), PREFETCH_SONG_WAIT).await;
                     let from = song.as_ref().map_or(&seed, |s| &s.id);
+                    if related {
+                        let tracks = ytm::related(api, from, me).await.map(ytm::related_songs).unwrap_or_else(|e| {
+                            log::warn!("related for {from}: {e:#}; playing its radio");
+                            Vec::new()
+                        });
+                        log::info!("related for {from}: {} songs", tracks.len());
+                        if !tracks.is_empty() {
+                            return Ok(Some(Resp::Radio { seed, tracks, chips: Vec::new(), mix: None, related, smart, ask }));
+                        }
+                    }
                     // A list's mix it won't make (a private playlist signed out): the song's radio.
                     let mut radio = match mix.as_deref() {
                         Some(mix) => self.radio(from, Some(mix), me).await.unwrap_or_else(|e| {
@@ -2207,7 +2271,7 @@ impl Backend {
                     if radio.tracks.is_empty() {
                         radio = self.radio(from, None, me).await?;
                     }
-                    Resp::Radio { seed, tracks: radio.tracks, chips: radio.chips, mix: made, smart, ask }
+                    Resp::Radio { seed, tracks: radio.tracks, chips: radio.chips, mix: made, related: false, smart, ask }
                 }
                 Req::Link { link, to } => {
                     let found = match self.follow(&link, to, me).await {
@@ -2638,11 +2702,45 @@ impl Backend {
         }))
     }
 
+    /// Songs a search sent signed out found, which their rows don't say can be saved: the
+    /// account can, while it's still the one signed in at `epoch`.
+    fn note_savable<'a>(&self, tracks: impl IntoIterator<Item = &'a Track>, epoch: u64) {
+        ytm::note_savable(tracks, || matches!(self.api.account_at(epoch), Ok(Some(_))));
+    }
+
     /// Songs, videos, albums, artists and playlists for a search, asked at once (podcast
     /// shows and episodes too when those are shown), with the Top result and spelling of
     /// the search's own answer. Only the songs must arrive.
-    async fn search(&self, query: String, me: bool) -> anyhow::Result<Resp> {
+    ///
+    /// Signed in, YouTube Music's order for the account often puts an exact title well down
+    /// the list. So unless that order is asked for (`personal`), the Top result, songs and
+    /// videos come from the same search sent signed out. The account's own still goes, for
+    /// its search history and the rest of the page. `epoch`: see [`Backend::handle`].
+    async fn search(&self, query: String, me: bool, personal: bool, epoch: u64) -> anyhow::Result<Resp> {
         let api = &*self.api;
+        let split = me && !personal;
+        let everyones = async {
+            if !split {
+                return None;
+            }
+            Some(tokio::join!(in_time(ytm::search_lead(api, &query, false)), in_time(ytm::search_songs_page(api, &query, false))))
+        };
+        // With whether they came as the account. Asked as it only when none come signed out.
+        let videos = async {
+            if split {
+                match in_time(ytm::search_videos_page(api, &query, false)).await {
+                    Ok(v) if !v.tracks.is_empty() => return (v, false),
+                    Ok(_) => log::warn!("the signed-out search found no videos, asking as the account"),
+                    Err(e) => log::warn!("the signed-out search's videos didn't load, asking as the account: {e:#}"),
+                }
+            }
+            let mut own = ytm::search_videos_page(api, &query, me).await.unwrap_or_default();
+            // None either way: a next page's token alone would show a Videos heading over nothing.
+            if split && own.tracks.is_empty() {
+                own.continuation = None;
+            }
+            (own, me)
+        };
         let podcasts = async {
             if !ytm::podcasts() {
                 return (Vec::new(), Vec::new());
@@ -2650,21 +2748,42 @@ impl Backend {
             let (shows, episodes) = tokio::join!(ytm::search_cards(api, &query, ytm::Filter::Podcasts, me), ytm::search_episodes(api, &query, me));
             (shows.unwrap_or_default(), episodes.unwrap_or_default())
         };
-        let (lead, t, v, al, ar, pl, cm, (podcasts, episodes)) = tokio::join!(
+        let (everyones, lead, t, (v, videos_more_signed_in), al, ar, pl, cm, (podcasts, episodes)) = tokio::join!(
+            everyones,
             ytm::search_lead(api, &query, me),
             ytm::search_songs_page(api, &query, me),
-            ytm::search_videos_page(api, &query, me),
+            videos,
             ytm::search_cards(api, &query, ytm::Filter::Albums, me),
             ytm::search_cards(api, &query, ytm::Filter::Artists, me),
             ytm::search_cards(api, &query, ytm::Filter::Playlists, me),
             ytm::search_cards(api, &query, ytm::Filter::Community, me),
             podcasts,
         );
-        let (t, v) = (t?, v.unwrap_or_default());
+        let (everyones_lead, (t, tracks_more_signed_in)) = match everyones {
+            Some((lead, songs)) => (Some(lead), merge_songs(songs, t)?),
+            None => (None, (t?, me)),
+        };
+        if !tracks_more_signed_in {
+            self.note_savable(&t.tracks, epoch);
+        }
         let (albums, artists, playlists) = (al.unwrap_or_default(), ar.unwrap_or_default(), pl.unwrap_or_default());
         // Only playlists, should the reply carry another kind of shelf too.
         let community: Vec<Card> = cm.unwrap_or_default().into_iter().filter(|c| matches!(c.target, Target::Playlist(_))).collect();
         let lead = lead.inspect_err(|e| log::warn!("the search's own answer didn't load: {e:#}")).unwrap_or_default();
+        let (top, spelling) = match everyones_lead {
+            Some(Ok(l)) => {
+                if let Some(Card { target: Target::Song(t), .. }) = &l.top {
+                    self.note_savable([t], epoch);
+                }
+                // It doesn't always have one.
+                (l.top.or(lead.top), l.spelling)
+            }
+            Some(Err(e)) => {
+                log::warn!("the signed-out search's own answer didn't load, using the account's: {e:#}");
+                (lead.top, lead.spelling)
+            }
+            None => (lead.top, lead.spelling),
+        };
         // A shelf is what the search's own answer ranked of its kind, and the search of
         // that kind alone fills its Show all. Where the answer ranked none, the shelf is
         // that search, as the whole page is without the answer.
@@ -2677,13 +2796,15 @@ impl Backend {
             (lead.playlists, Vec::new(), playlists.into_iter().chain(community).collect())
         };
         Ok(Resp::Search(SearchResults {
-            top: lead.top,
-            spelling: lead.spelling,
+            top,
+            spelling,
             tracks: t.tracks,
             tracks_more: t.continuation,
+            tracks_more_signed_in,
             tracks_more_loading: false,
             videos: v.tracks,
             videos_more: v.continuation,
+            videos_more_signed_in,
             videos_more_loading: false,
             albums,
             artists,
@@ -2696,6 +2817,7 @@ impl Backend {
             episodes,
             query,
             scope: ytm::Scope::Everywhere,
+            personal: me.then_some(personal),
         }))
     }
 
@@ -2731,8 +2853,9 @@ impl Backend {
             playlists_failed: pls.is_err(),
             albums_failed: albums.is_err(),
             artists_failed: artists.is_err(),
-            playlists: pls.map(|p| p.into_iter().filter(saved_playlist_visible).collect()).unwrap_or_default(),
-            albums: albums.unwrap_or_default(),
+            playlists_complete: pls.as_ref().is_ok_and(|(_, complete)| *complete),
+            playlists: pls.map(|(cards, _)| cards.into_iter().filter(saved_playlist_visible).collect()).unwrap_or_default(),
+            albums: albums.map(|(cards, _)| cards).unwrap_or_default(),
             podcasts,
             artists: artists.unwrap_or_default(),
         }))
@@ -6939,7 +7062,7 @@ mod artist_pic_tests {
 
     fn artist(name: &str, id: &str, url: &str) -> Card {
         let thumbs = vec![Thumb { url: url.into(), width: 120, height: 120 }];
-        Card { title: name.into(), subtitle: String::new(), thumbs, target: Target::Artist(id.into()), round: true, links: Vec::new(), album: None }
+        Card { title: name.into(), subtitle: String::new(), thumbs, target: Target::Artist(id.into()), round: true, links: Vec::new(), album: None, album_explicit: false }
     }
 
     #[test]
@@ -7222,6 +7345,53 @@ mod download_queue_tests {
 }
 
 #[cfg(test)]
+mod merge_songs_tests {
+    use super::merge_songs;
+    use crate::model::Track;
+    use crate::ytm::SearchPage;
+
+    fn page(ids: &[&str], token: &str) -> anyhow::Result<SearchPage> {
+        let tracks = ids.iter().map(|id| Track { id: (*id).into(), ..Default::default() }).collect();
+        Ok(SearchPage { tracks, continuation: Some(token.into()) })
+    }
+
+    fn failed() -> anyhow::Result<SearchPage> {
+        Err(anyhow::anyhow!("refused"))
+    }
+
+    /// The songs' ids, the next page's token and whether it's the account's.
+    fn merged(everyones: anyhow::Result<SearchPage>, own: anyhow::Result<SearchPage>) -> (Vec<String>, Option<String>, bool) {
+        let (page, signed_in) = merge_songs(everyones, own).unwrap();
+        (page.tracks.into_iter().map(|t| t.id).collect(), page.continuation, signed_in)
+    }
+
+    fn songs(ids: &[&str], token: &str, signed_in: bool) -> (Vec<String>, Option<String>, bool) {
+        (ids.iter().map(|id| (*id).into()).collect(), Some(token.into()), signed_in)
+    }
+
+    #[test]
+    fn everyones_order_leads_and_the_accounts_missing_songs_follow_once() {
+        let found = merged(page(&["a", "b", "c"], "everyone"), page(&["x", "c", "y", "a", "x"], "own"));
+        assert_eq!(found, songs(&["a", "b", "c", "x", "y"], "everyone", false));
+    }
+
+    #[test]
+    fn without_everyones_songs_the_accounts_page_stands_with_its_own_token() {
+        for everyones in [failed(), page(&[], "everyone")] {
+            assert_eq!(merged(everyones, page(&["x", "y"], "own")), songs(&["x", "y"], "own", true));
+        }
+    }
+
+    #[test]
+    fn songs_fail_only_when_both_searches_did() {
+        assert_eq!(merged(page(&["a"], "everyone"), failed()), songs(&["a"], "everyone", false));
+        // Nothing found isn't a failure.
+        assert_eq!(merged(page(&[], "everyone"), failed()), songs(&[], "everyone", false));
+        assert!(merge_songs(failed(), failed()).is_err());
+    }
+}
+
+#[cfg(test)]
 mod explore_tests {
     use super::*;
 
@@ -7234,6 +7404,7 @@ mod explore_tests {
             round: false,
             links: artist_id.map(|id| model::Link { name: "Artist".into(), id: Some(id.into()) }).into_iter().collect(),
             album: None,
+            album_explicit: false,
         }
     }
 
